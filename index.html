@@ -96,7 +96,7 @@
       <h1>Geo Plane</h1>
       <div class="hint">
         <span>ЛКМ</span> — поставить точку<br />
-        <span>ЛКМ удерж.</span> — переместить точку<br />
+        <span>ЛКМ удерж.</span> — переместить / транспортир<br />
         <span>СКМ</span> — соединить / разъединить<br />
         <span>ПКМ</span> — удалить точку<br />
         <span class="c-len">ЛКМ на длину</span> — зафиксировать длину<br />
@@ -110,16 +110,14 @@
       Зафикс. углов: <span class="val" id="ak-count">0</span>
     </div>
     <div id="toast"></div>
-
     <script>
-      const canvas = document.getElementById("c");
-      const ctx = canvas.getContext("2d");
-      const ptCountEl = document.getElementById("pt-count");
-      const lnCountEl = document.getElementById("ln-count");
-      const lkCountEl = document.getElementById("lk-count");
-      const akCountEl = document.getElementById("ak-count");
+      const canvas = document.getElementById("c"),
+        ctx = canvas.getContext("2d");
+      const ptCountEl = document.getElementById("pt-count"),
+        lnCountEl = document.getElementById("ln-count");
+      const lkCountEl = document.getElementById("lk-count"),
+        akCountEl = document.getElementById("ak-count");
       const toastEl = document.getElementById("toast");
-
       let W, H;
       function resize() {
         W = canvas.width = innerWidth;
@@ -128,36 +126,30 @@
       }
       window.addEventListener("resize", resize);
 
-      // ── State ─────────────────────────────────────────────────────────────────────
-      const points = [];
-      // edges: "i-j" (i<j) → { locked:bool, lockedLen:number }
-      const edges = new Map();
-
-      // Angle constraints:
-      // key = "vertex:arm1:arm2"  (arm1 < arm2)
-      // value = { vertex, arm1, arm2, lockedDeg,
-      //           ray1: angle-of-line from vertex TO arm1 (radians, at lock time),
-      //           ray2: angle-of-line from vertex TO arm2 }
-      // Semantics: arm1 and arm2 must remain on their respective rays from vertex.
-      // The VERTEX is free to move (it just shifts both rays with it).
-      const angleConstraints = new Map();
-
-      let dragIdx = -1;
-      let dragOffX = 0,
-        dragOffY = 0;
-      let connectStart = -1;
+      const points = [],
+        edges = new Map(),
+        angleConstraints = new Map();
+      let dragIdx = -1,
+        dragOffX = 0,
+        dragOffY = 0,
+        connectStart = -1;
       let mouseX = 0,
-        mouseY = 0;
-      let hoverIdx = -1;
-      let hoverEdgeKey = null;
-      let hoverAngleKey = null;
-
-      const POINT_R = 7,
+        mouseY = 0,
+        hoverIdx = -1,
+        hoverEdgeKey = null,
+        hoverAngleKey = null;
+      let protractorIdx = -1,
+        protractorTimer = null,
+        protractorVisible = false,
+        holdStartX = 0,
+        holdStartY = 0;
+      const HOLD_DELAY = 280,
+        PROTO_R = 100,
+        MOVE_CANCEL = 6,
+        POINT_R = 7,
         HIT_R = 14;
 
-      // ── Helpers ───────────────────────────────────────────────────────────────────
       const pd = (a, b) => Math.hypot(a.x - b.x, a.y - b.y);
-
       function edgeKey(i, j) {
         return i < j ? `${i}-${j}` : `${j}-${i}`;
       }
@@ -167,11 +159,7 @@
       function angleKey(v, a, b) {
         return a < b ? `${v}:${a}:${b}` : `${v}:${b}:${a}`;
       }
-      function parseAngle(k) {
-        return k.split(":").map(Number);
-      }
-
-      function showToast(msg, color = "#ffffff") {
+      function showToast(msg, color = "#fff") {
         toastEl.textContent = msg;
         toastEl.style.color = color;
         toastEl.style.borderColor = color + "44";
@@ -179,7 +167,6 @@
         clearTimeout(toastEl._t);
         toastEl._t = setTimeout(() => toastEl.classList.remove("show"), 2000);
       }
-
       function neighborsOf(idx) {
         const nb = [];
         for (const k of edges.keys()) {
@@ -189,67 +176,42 @@
         }
         return nb;
       }
-
-      // Angle at vertex V (point object) between directions to A and B (point objects), in degrees 0-360
       function angleBetween(V, A, B) {
         const ax = A.x - V.x,
-          ay = A.y - V.y;
-        const bx = B.x - V.x,
+          ay = A.y - V.y,
+          bx = B.x - V.x,
           by = B.y - V.y;
-        const dot = ax * bx + ay * by;
-        const cross = ax * by - ay * bx;
-        return Math.abs((Math.atan2(Math.abs(cross), dot) * 180) / Math.PI);
+        return Math.abs(
+          (Math.atan2(Math.abs(ax * by - ay * bx), ax * bx + ay * by) * 180) /
+            Math.PI,
+        );
       }
 
-      // ── Constraint enforcement ────────────────────────────────────────────────────
-      /*
-  When point `movedIdx` is dragged:
-
-  LENGTH constraint on edge (movedIdx, other):
-    → project movedIdx onto circle of radius lockedLen centred at other.
-
-  ANGLE constraint  { vertex V, arm1 A, arm2 B, ray1, ray2 }:
-    Case 1 – movedIdx === A (or B):
-      A must stay on the ray from V at angle ray1.
-      Project A onto that ray; keep its distance from V (only direction is constrained).
-      → A' = V + dist(V,A) * (cos ray1, sin ray1)
-    Case 2 – movedIdx === V:
-      V moves freely; the two arms are NOT dragged here so we do nothing.
-      (The arms keep their positions; only V moves, which changes the visual angle –
-       but the constraint semantics say V is the "hinge" and can be repositioned freely.)
-*/
       function enforceConstraints(movedIdx) {
         for (let pass = 0; pass < 20; pass++) {
-          let anyChange = false;
-
-          // ── Length ──
+          let any = false;
           for (const [key, info] of edges) {
             if (!info.locked) continue;
-            const [i, j] = parseEdge(key);
-            const isI = i === movedIdx,
-              isJ = j === movedIdx;
-            if (!isI && !isJ) continue;
-            const moved = points[movedIdx];
-            const anchor = points[isI ? j : i];
-            const d = pd(moved, anchor);
+            const [i, j] = parseEdge(key),
+              isI = i === movedIdx;
+            if (!isI && j !== movedIdx) continue;
+            const moved = points[movedIdx],
+              anchor = points[isI ? j : i],
+              d = pd(moved, anchor);
             if (Math.abs(d - info.lockedLen) < 0.05) continue;
             if (d < 0.001) {
               moved.x += info.lockedLen;
-              anyChange = true;
+              any = true;
               continue;
             }
             const s = info.lockedLen / d;
             moved.x = anchor.x + (moved.x - anchor.x) * s;
             moved.y = anchor.y + (moved.y - anchor.y) * s;
-            anyChange = true;
+            any = true;
           }
-
-          // ── Angle ──
           for (const [, ac] of angleConstraints) {
             const { vertex: v, arm1, arm2, ray1, ray2 } = ac;
             if (!points[v] || !points[arm1] || !points[arm2]) continue;
-
-            // Only constrain if movedIdx is one of the arms
             let armIdx = -1,
               ray = 0;
             if (movedIdx === arm1) {
@@ -259,27 +221,193 @@
               armIdx = arm2;
               ray = ray2;
             } else continue;
-
-            const V = points[v];
-            const arm = points[armIdx];
-            const dist = pd(V, arm);
+            const V = points[v],
+              arm = points[armIdx],
+              dist = pd(V, arm);
             if (dist < 0.001) continue;
-
-            // Project arm onto the locked ray from V
-            const nx = V.x + Math.cos(ray) * dist;
-            const ny = V.y + Math.sin(ray) * dist;
+            const nx = V.x + Math.cos(ray) * dist,
+              ny = V.y + Math.sin(ray) * dist;
             if (Math.abs(nx - arm.x) < 0.05 && Math.abs(ny - arm.y) < 0.05)
               continue;
             arm.x = nx;
             arm.y = ny;
-            anyChange = true;
+            any = true;
           }
-
-          if (!anyChange) break;
+          if (!any) break;
         }
       }
 
-      // ── Ghost visuals ─────────────────────────────────────────────────────────────
+      // ── Protractor ────────────────────────────────────────────────────────────────
+      // Convention displayed to user: 0°=right, 90°=UP, 180°=left, 270°=down
+      // Screen reality (canvas): +Y is DOWN, so screen_angle = -display_angle
+      // i.e. display_deg = (360 - screen_deg_cw) % 360
+      // Tick at screen position screenDeg CW from right, labelled (360-screenDeg)%360
+
+      function screenToDisplay(screenDeg) {
+        return (360 - screenDeg + 3600) % 360;
+      }
+
+      // Convert display degrees (user-facing) to screen radians for canvas drawing
+      function displayToRad(displayDeg) {
+        return (-displayDeg * Math.PI) / 180; // negate because Y-down flips rotation
+      }
+
+      function drawProtractor(idx) {
+        if (!protractorVisible || idx < 0 || !points[idx]) return;
+        const P = points[idx],
+          nb = neighborsOf(idx),
+          R = PROTO_R;
+        ctx.save();
+        ctx.translate(P.x, P.y);
+
+        // Halo
+        const halo = ctx.createRadialGradient(0, 0, R * 0.6, 0, 0, R * 1.5);
+        halo.addColorStop(0, "#4af0c40a");
+        halo.addColorStop(1, "transparent");
+        ctx.fillStyle = halo;
+        ctx.beginPath();
+        ctx.arc(0, 0, R * 1.5, 0, Math.PI * 2);
+        ctx.fill();
+
+        // Disc
+        ctx.fillStyle = "#060612e8";
+        ctx.beginPath();
+        ctx.arc(0, 0, R, 0, Math.PI * 2);
+        ctx.fill();
+
+        // Tick marks
+        // We iterate screen degrees 0-359 clockwise.
+        // But we DISPLAY label = (360 - screenDeg) % 360 at each position.
+        for (let sDeg = 0; sDeg < 360; sDeg++) {
+          const sRad = (sDeg * Math.PI) / 180; // screen angle (clockwise from right)
+          const is10 = sDeg % 10 === 0,
+            is5 = sDeg % 5 === 0;
+          const tlen = is10 ? R * 0.17 : is5 ? R * 0.1 : R * 0.055;
+          ctx.strokeStyle = is10
+            ? "#4af0c477"
+            : is5
+              ? "#4af0c83a"
+              : "#4af0c41c";
+          ctx.lineWidth = is10 ? 1 : 0.5;
+          ctx.beginPath();
+          ctx.moveTo(Math.cos(sRad) * (R - tlen), Math.sin(sRad) * (R - tlen));
+          ctx.lineTo(Math.cos(sRad) * R, Math.sin(sRad) * R);
+          ctx.stroke();
+        }
+
+        // Number labels every 30° — placed at screen position, showing display value
+        ctx.font = "500 8px JetBrains Mono";
+        ctx.textAlign = "center";
+        ctx.textBaseline = "middle";
+        for (let sDeg = 0; sDeg < 360; sDeg += 30) {
+          const sRad = (sDeg * Math.PI) / 180;
+          const lx = Math.cos(sRad) * (R * 0.76);
+          const ly = Math.sin(sRad) * (R * 0.76);
+          const displayDeg = screenToDisplay(sDeg); // what user sees: 0=right,90=up,180=left,270=down
+          ctx.save();
+          ctx.translate(lx, ly);
+          ctx.fillStyle = "#4af0c477";
+          ctx.fillText(displayDeg + "°", 0, 0);
+          ctx.restore();
+        }
+
+        // Rim + inner ring + crosshair
+        ctx.strokeStyle = "#4af0c455";
+        ctx.lineWidth = 1.5;
+        ctx.beginPath();
+        ctx.arc(0, 0, R, 0, Math.PI * 2);
+        ctx.stroke();
+        ctx.strokeStyle = "#4af0c820";
+        ctx.lineWidth = 1;
+        ctx.beginPath();
+        ctx.arc(0, 0, R * 0.52, 0, Math.PI * 2);
+        ctx.stroke();
+        ctx.strokeStyle = "#4af0c820";
+        ctx.lineWidth = 0.5;
+        ctx.setLineDash([3, 5]);
+        ctx.beginPath();
+        ctx.moveTo(-R, 0);
+        ctx.lineTo(R, 0);
+        ctx.stroke();
+        ctx.beginPath();
+        ctx.moveTo(0, -R);
+        ctx.lineTo(0, R);
+        ctx.stroke();
+        ctx.setLineDash([]);
+
+        // Centre dot
+        ctx.fillStyle = "#4af0c4cc";
+        ctx.beginPath();
+        ctx.arc(0, 0, 3, 0, Math.PI * 2);
+        ctx.fill();
+
+        // Neighbour lines + labels
+        for (let ni = 0; ni < nb.length; ni++) {
+          const N = points[nb[ni]];
+          if (!N) continue;
+          // Screen angle (atan2 gives clockwise-positive because Y is down)
+          const sRad = Math.atan2(N.y - P.y, N.x - P.x);
+          let sDeg = (sRad * 180) / Math.PI;
+          if (sDeg < 0) sDeg += 360;
+
+          // Display angle: counter-clockwise convention
+          const dispDeg = screenToDisplay(sDeg);
+
+          ctx.save();
+          // Dashed line across disc
+          ctx.strokeStyle = "#e8ff4766";
+          ctx.lineWidth = 1.5;
+          ctx.setLineDash([4, 5]);
+          ctx.beginPath();
+          ctx.moveTo(
+            Math.cos(sRad + Math.PI) * R,
+            Math.sin(sRad + Math.PI) * R,
+          );
+          ctx.lineTo(Math.cos(sRad) * R, Math.sin(sRad) * R);
+          ctx.stroke();
+          ctx.setLineDash([]);
+
+          // Rim dot
+          ctx.shadowColor = "#e8ff47";
+          ctx.shadowBlur = 10;
+          ctx.fillStyle = "#e8ff47cc";
+          ctx.beginPath();
+          ctx.arc(Math.cos(sRad) * R, Math.sin(sRad) * R, 4, 0, Math.PI * 2);
+          ctx.fill();
+          ctx.shadowBlur = 0;
+
+          // Arc from screen 0 (right) sweeping to the line — drawn clockwise on screen
+          // but representing CCW display convention via label
+          const arcR = R * 0.28 + ni * 9;
+          ctx.strokeStyle = "#e8ff4733";
+          ctx.lineWidth = 1;
+          ctx.beginPath();
+          if (sRad >= 0) ctx.arc(0, 0, arcR, 0, sRad, false);
+          else ctx.arc(0, 0, arcR, 0, sRad, true);
+          ctx.stroke();
+
+          // Label outside rim at screen position
+          const labelR = R + 22;
+          const lx = Math.cos(sRad) * labelR,
+            ly = Math.sin(sRad) * labelR;
+          const label = dispDeg.toFixed(1) + "°";
+          ctx.font = "600 11px JetBrains Mono";
+          ctx.textAlign = "center";
+          ctx.textBaseline = "middle";
+          const tw = ctx.measureText(label).width;
+          ctx.fillStyle = "#0a0a0fee";
+          ctx.strokeStyle = "#e8ff4799";
+          ctx.lineWidth = 1;
+          roundRect(lx - tw / 2 - 5, ly - 9, tw + 10, 18, 3);
+          ctx.fill();
+          ctx.stroke();
+          ctx.fillStyle = "#e8ff47";
+          ctx.fillText(label, lx, ly);
+          ctx.restore();
+        }
+        ctx.restore();
+      }
+
       function drawGhostCircles(idx) {
         for (const [key, info] of edges) {
           if (!info.locked) continue;
@@ -297,16 +425,14 @@
           ctx.restore();
         }
       }
-
       function drawGhostRays(idx) {
         for (const [, ac] of angleConstraints) {
           const { vertex: v, arm1, arm2, ray1, ray2 } = ac;
           if (idx !== arm1 && idx !== arm2) continue;
           if (!points[v]) continue;
-          const V = points[v];
-          const ray = idx === arm1 ? ray1 : ray2;
-          const len = 2000; // long ray
-
+          const V = points[v],
+            ray = idx === arm1 ? ray1 : ray2,
+            len = 2000;
           ctx.save();
           ctx.strokeStyle = "#c77dff28";
           ctx.lineWidth = 1;
@@ -315,33 +441,10 @@
           ctx.moveTo(V.x - Math.cos(ray) * len, V.y - Math.sin(ray) * len);
           ctx.lineTo(V.x + Math.cos(ray) * len, V.y + Math.sin(ray) * len);
           ctx.stroke();
-
-          // Arrow head in drag direction
-          const arm = points[idx];
-          const towardAngle = Math.atan2(arm.y - V.y, arm.x - V.x);
-          const sign = Math.cos(towardAngle - ray) >= 0 ? 1 : -1;
-          const tipX = V.x + Math.cos(ray) * sign * len * 0.9;
-          const tipY = V.y + Math.sin(ray) * sign * len * 0.9;
-          const headAng = ray + (sign > 0 ? 0 : Math.PI);
-          ctx.strokeStyle = "#c77dff55";
-          ctx.setLineDash([]);
-          ctx.lineWidth = 1.5;
-          ctx.beginPath();
-          ctx.moveTo(
-            tipX - Math.cos(headAng - 0.35) * 12,
-            tipY - Math.sin(headAng - 0.35) * 12,
-          );
-          ctx.lineTo(tipX, tipY);
-          ctx.lineTo(
-            tipX - Math.cos(headAng + 0.35) * 12,
-            tipY - Math.sin(headAng + 0.35) * 12,
-          );
-          ctx.stroke();
           ctx.restore();
         }
       }
 
-      // ── Draw utilities ────────────────────────────────────────────────────────────
       function roundRect(x, y, w, h, r) {
         ctx.beginPath();
         ctx.moveTo(x + r, y);
@@ -355,11 +458,10 @@
         ctx.arcTo(x, y, x + w, y, r);
         ctx.closePath();
       }
-
       function inRotatedRect(mx, my, cx, cy, w, h, ang) {
         const cos = Math.cos(-ang),
-          sin = Math.sin(-ang);
-        const dx = mx - cx,
+          sin = Math.sin(-ang),
+          dx = mx - cx,
           dy = my - cy;
         return (
           Math.abs(dx * cos - dy * sin) < w / 2 + 4 &&
@@ -367,7 +469,6 @@
         );
       }
 
-      // ── Grid ──────────────────────────────────────────────────────────────────────
       function drawGrid() {
         for (let x = 0; x < W; x += 40) {
           ctx.strokeStyle = x % 200 === 0 ? "#ffffff0d" : "#ffffff05";
@@ -399,22 +500,18 @@
         ctx.setLineDash([]);
       }
 
-      // ── Edges ─────────────────────────────────────────────────────────────────────
-      const edgeLabelHitAreas = []; // { key, cx, cy, w, h, ang }
-      const angleLabelHitAreas = []; // { key, v, arm1, arm2, cx, cy }
-
+      const edgeLabelHits = [],
+        angleLabelHits = [];
       function drawEdges() {
-        edgeLabelHitAreas.length = 0;
+        edgeLabelHits.length = 0;
         hoverEdgeKey = null;
-
         for (const [key, info] of edges) {
           const [i, j] = parseEdge(key);
           const a = points[i],
             b = points[j];
           if (!a || !b) continue;
-          const locked = info.locked;
-          const lc = locked ? "#ff9f43" : "#4af0c4";
-
+          const locked = info.locked,
+            lc = locked ? "#ff9f43" : "#4af0c4";
           ctx.save();
           ctx.strokeStyle = lc;
           ctx.lineWidth = locked ? 2 : 1.5;
@@ -425,11 +522,9 @@
           ctx.lineTo(b.x, b.y);
           ctx.stroke();
           ctx.restore();
-
-          // Label
           const cx = (a.x + b.x) / 2,
-            cy = (a.y + b.y) / 2;
-          const ang = Math.atan2(b.y - a.y, b.x - a.x);
+            cy = (a.y + b.y) / 2,
+            ang = Math.atan2(b.y - a.y, b.x - a.x);
           const label = (locked ? "🔒 " : "") + pd(a, b).toFixed(1) + " px";
           ctx.save();
           ctx.translate(cx, cy);
@@ -437,8 +532,8 @@
           ctx.font = "400 9px JetBrains Mono";
           ctx.textAlign = "center";
           ctx.textBaseline = "bottom";
-          const tw = ctx.measureText(label).width;
-          const isHov = inRotatedRect(mouseX, mouseY, cx, cy, tw + 10, 13, ang);
+          const tw = ctx.measureText(label).width,
+            isHov = inRotatedRect(mouseX, mouseY, cx, cy, tw + 10, 13, ang);
           if (isHov) hoverEdgeKey = key;
           ctx.fillStyle = locked ? "#1a0f00ee" : "#0a0a0fdd";
           ctx.strokeStyle = locked
@@ -455,51 +550,44 @@
           ctx.fillStyle = locked ? "#ff9f43" : isHov ? "#e8ff47" : "#e8ff47aa";
           ctx.fillText(label, 0, -2);
           ctx.restore();
-          edgeLabelHitAreas.push({ key, cx, cy, w: tw + 10, h: 13, ang });
+          edgeLabelHits.push({ key, cx, cy, w: tw + 10, h: 13, ang });
         }
       }
-
-      // ── Angles ────────────────────────────────────────────────────────────────────
       function drawAngles() {
-        angleLabelHitAreas.length = 0;
+        angleLabelHits.length = 0;
         hoverAngleKey = null;
-
-        const neighbors = points.map(() => []);
+        const nb = points.map(() => []);
         for (const k of edges.keys()) {
           const [i, j] = parseEdge(k);
           if (points[i] && points[j]) {
-            neighbors[i].push(j);
-            neighbors[j].push(i);
+            nb[i].push(j);
+            nb[j].push(i);
           }
         }
         for (let v = 0; v < points.length; v++) {
-          const nb = neighbors[v];
-          if (nb.length < 2) continue;
-          for (let ai = 0; ai < nb.length; ai++)
-            for (let bi = ai + 1; bi < nb.length; bi++)
-              drawOneAngle(v, nb[ai], nb[bi]);
+          if (nb[v].length < 2) continue;
+          for (let ai = 0; ai < nb[v].length; ai++)
+            for (let bi = ai + 1; bi < nb[v].length; bi++)
+              drawOneAngle(v, nb[v][ai], nb[v][bi]);
         }
       }
-
       function drawOneAngle(v, a, b) {
         const V = points[v],
           A = points[a],
           B = points[b];
-        const ang1 = Math.atan2(A.y - V.y, A.x - V.x);
-        const ang2 = Math.atan2(B.y - V.y, B.x - V.x);
+        const ang1 = Math.atan2(A.y - V.y, A.x - V.x),
+          ang2 = Math.atan2(B.y - V.y, B.x - V.x);
         let diff = ang2 - ang1;
         while (diff > Math.PI) diff -= 2 * Math.PI;
         while (diff < -Math.PI) diff += 2 * Math.PI;
-        const deg = Math.abs((diff * 180) / Math.PI);
-        const midAng = ang1 + diff / 2;
-        const R = 28;
-
-        const key = angleKey(v, a, b);
-        const isLocked = angleConstraints.has(key);
-        const arcColor = isLocked ? "#c77dff" : "#ff6b9d";
-
+        const deg = Math.abs((diff * 180) / Math.PI),
+          midAng = ang1 + diff / 2,
+          R = 28;
+        const key = angleKey(v, a, b),
+          isLocked = angleConstraints.has(key),
+          ac = isLocked ? "#c77dff" : "#ff6b9d";
         ctx.save();
-        ctx.strokeStyle = arcColor + (isLocked ? "cc" : "88");
+        ctx.strokeStyle = ac + (isLocked ? "cc" : "88");
         ctx.lineWidth = isLocked ? 2 : 1.5;
         if (isLocked) {
           ctx.shadowColor = "#c77dff";
@@ -510,19 +598,16 @@
         else ctx.arc(V.x, V.y, R, ang2, ang1);
         ctx.stroke();
         ctx.restore();
-
-        // Label
-        const lx = V.x + Math.cos(midAng) * (R + 18);
-        const ly = V.y + Math.sin(midAng) * (R + 18);
+        const lx = V.x + Math.cos(midAng) * (R + 18),
+          ly = V.y + Math.sin(midAng) * (R + 18);
         const label = (isLocked ? "📐 " : "") + deg.toFixed(1) + "°";
         ctx.save();
         ctx.font = "600 10px JetBrains Mono";
         ctx.textAlign = "center";
         ctx.textBaseline = "middle";
-        const tw = ctx.measureText(label).width;
-        const isHov = Math.hypot(mouseX - lx, mouseY - ly) < tw / 2 + 10;
+        const tw = ctx.measureText(label).width,
+          isHov = Math.hypot(mouseX - lx, mouseY - ly) < tw / 2 + 10;
         if (isHov) hoverAngleKey = key;
-
         ctx.fillStyle = isLocked ? "#150020ee" : "#0a0a0fdd";
         ctx.strokeStyle = isLocked
           ? isHov
@@ -538,30 +623,37 @@
         ctx.fillStyle = isLocked ? "#c77dff" : isHov ? "#ff6b9d" : "#ff6b9daa";
         ctx.fillText(label, lx, ly);
         ctx.restore();
-
-        angleLabelHitAreas.push({ key, v, arm1: a, arm2: b, cx: lx, cy: ly });
+        angleLabelHits.push({ key, v, arm1: a, arm2: b, cx: lx, cy: ly });
       }
-
-      // ── Points ────────────────────────────────────────────────────────────────────
       function drawPoints() {
         for (let i = 0; i < points.length; i++) {
-          const p = points[i];
-          const isHov = i === hoverIdx,
-            isCon = i === connectStart;
+          const p = points[i],
+            isHov = i === hoverIdx,
+            isCon = i === connectStart,
+            isPro = i === protractorIdx && protractorVisible;
           ctx.save();
-          const gR = isHov || isCon ? 18 : 12;
+          const gR = isHov || isCon || isPro ? 18 : 12;
           const grad = ctx.createRadialGradient(p.x, p.y, 0, p.x, p.y, gR);
-          grad.addColorStop(0, isCon ? "#ff6b9d55" : "#e8ff4733");
+          grad.addColorStop(
+            0,
+            isCon ? "#ff6b9d55" : isPro ? "#4af0c433" : "#e8ff4733",
+          );
           grad.addColorStop(1, "transparent");
           ctx.fillStyle = grad;
           ctx.beginPath();
           ctx.arc(p.x, p.y, gR, 0, Math.PI * 2);
           ctx.fill();
-          ctx.shadowColor = isCon ? "#ff6b9d" : "#e8ff47";
-          ctx.shadowBlur = isHov ? 16 : 8;
-          ctx.fillStyle = isCon ? "#ff6b9d" : "#e8ff47";
+          ctx.shadowColor = isCon ? "#ff6b9d" : isPro ? "#4af0c4" : "#e8ff47";
+          ctx.shadowBlur = isHov || isPro ? 20 : 8;
+          ctx.fillStyle = isCon ? "#ff6b9d" : isPro ? "#4af0c4" : "#e8ff47";
           ctx.beginPath();
-          ctx.arc(p.x, p.y, isHov ? POINT_R + 2 : POINT_R, 0, Math.PI * 2);
+          ctx.arc(
+            p.x,
+            p.y,
+            isHov || isPro ? POINT_R + 2 : POINT_R,
+            0,
+            Math.PI * 2,
+          );
           ctx.fill();
           ctx.fillStyle = "#0a0a0f";
           ctx.beginPath();
@@ -576,7 +668,6 @@
           ctx.restore();
         }
       }
-
       function drawConnectPreview() {
         if (connectStart < 0) return;
         const p = points[connectStart];
@@ -592,26 +683,25 @@
         ctx.restore();
       }
 
-      // ── Main draw ─────────────────────────────────────────────────────────────────
       function draw() {
         ctx.clearRect(0, 0, W, H);
         drawGrid();
-        if (dragIdx >= 0) {
+        if (dragIdx >= 0 && !protractorVisible) {
           drawGhostCircles(dragIdx);
           drawGhostRays(dragIdx);
         }
         drawEdges();
         drawAngles();
+        if (protractorVisible && protractorIdx >= 0)
+          drawProtractor(protractorIdx);
         drawConnectPreview();
         drawPoints();
-
         ptCountEl.textContent = points.length;
         lnCountEl.textContent = edges.size;
         lkCountEl.textContent = [...edges.values()].filter(
           (e) => e.locked,
         ).length;
         akCountEl.textContent = angleConstraints.size;
-
         canvas.style.cursor =
           hoverAngleKey || hoverEdgeKey
             ? "pointer"
@@ -620,62 +710,50 @@
               : "crosshair";
       }
 
-      // ── Hit test ──────────────────────────────────────────────────────────────────
       function hitTest(x, y) {
         for (let i = points.length - 1; i >= 0; i--)
           if (pd(points[i], { x, y }) < HIT_R) return i;
         return -1;
       }
-
-      // ── Remap indices after point deletion ───────────────────────────────────────
-      function remapIdx(idx, removed) {
-        return idx > removed ? idx - 1 : idx;
+      function remapIdx(i, r) {
+        return i > r ? i - 1 : i;
       }
-
       function deletePoint(idx) {
-        // Remove all edges touching idx, re-key the rest
-        const newEdges = new Map();
+        const ne = new Map();
         for (const [k, v] of edges) {
           const [i, j] = parseEdge(k);
           if (i === idx || j === idx) continue;
-          newEdges.set(edgeKey(remapIdx(i, idx), remapIdx(j, idx)), v);
+          ne.set(edgeKey(remapIdx(i, idx), remapIdx(j, idx)), v);
         }
         edges.clear();
-        for (const [k, v] of newEdges) edges.set(k, v);
-
-        // Remove angle constraints touching idx, re-key the rest
-        const newAng = new Map();
+        for (const [k, v] of ne) edges.set(k, v);
+        const na = new Map();
         for (const [k, ac] of angleConstraints) {
           const { vertex: vv, arm1, arm2 } = ac;
           if (vv === idx || arm1 === idx || arm2 === idx) continue;
           const nv = remapIdx(vv, idx),
-            na = remapIdx(arm1, idx),
-            nb = remapIdx(arm2, idx);
-          newAng.set(angleKey(nv, na, nb), {
+            na2 = remapIdx(arm1, idx),
+            nb2 = remapIdx(arm2, idx);
+          na.set(angleKey(nv, na2, nb2), {
             ...ac,
             vertex: nv,
-            arm1: na,
-            arm2: nb,
+            arm1: na2,
+            arm2: nb2,
           });
         }
         angleConstraints.clear();
-        for (const [k, v] of newAng) angleConstraints.set(k, v);
-
+        for (const [k, v] of na) angleConstraints.set(k, v);
         points.splice(idx, 1);
       }
 
-      // ── Events ────────────────────────────────────────────────────────────────────
       canvas.addEventListener("contextmenu", (e) => e.preventDefault());
-
       canvas.addEventListener("mousedown", (e) => {
         e.preventDefault();
         const x = e.clientX,
           y = e.clientY;
-
         if (e.button === 0) {
-          // Priority 1: angle label
           if (hoverAngleKey) {
-            const rec = angleLabelHitAreas.find((r) => r.key === hoverAngleKey);
+            const rec = angleLabelHits.find((r) => r.key === hoverAngleKey);
             if (rec) {
               if (angleConstraints.has(hoverAngleKey)) {
                 angleConstraints.delete(hoverAngleKey);
@@ -685,9 +763,8 @@
                   A = points[rec.arm1],
                   B = points[rec.arm2];
                 const deg = angleBetween(V, A, B);
-                // Store the current ray angles FROM the vertex TO each arm
-                const ray1 = Math.atan2(A.y - V.y, A.x - V.x);
-                const ray2 = Math.atan2(B.y - V.y, B.x - V.x);
+                const ray1 = Math.atan2(A.y - V.y, A.x - V.x),
+                  ray2 = Math.atan2(B.y - V.y, B.x - V.x);
                 angleConstraints.set(hoverAngleKey, {
                   vertex: rec.v,
                   arm1: rec.arm1,
@@ -705,8 +782,6 @@
               return;
             }
           }
-
-          // Priority 2: edge label
           if (hoverEdgeKey) {
             const info = edges.get(hoverEdgeKey);
             if (info) {
@@ -715,7 +790,7 @@
               info.lockedLen = info.locked ? pd(points[i], points[j]) : 0;
               showToast(
                 info.locked
-                  ? `🔒 Длина зафиксирована: ${info.lockedLen.toFixed(1)} px`
+                  ? `🔒 Длина: ${info.lockedLen.toFixed(1)} px`
                   : "🔓 Длина освобождена",
                 "#ff9f43",
               );
@@ -723,13 +798,19 @@
               return;
             }
           }
-
-          // Priority 3: drag or place
           const idx = hitTest(x, y);
           if (idx >= 0) {
             dragIdx = idx;
             dragOffX = x - points[idx].x;
             dragOffY = y - points[idx].y;
+            holdStartX = x;
+            holdStartY = y;
+            clearTimeout(protractorTimer);
+            protractorTimer = setTimeout(() => {
+              protractorVisible = true;
+              protractorIdx = idx;
+              draw();
+            }, HOLD_DELAY);
           } else {
             points.push({ x, y });
             draw();
@@ -747,24 +828,36 @@
           }
         }
       });
-
       canvas.addEventListener("mousemove", (e) => {
         mouseX = e.clientX;
         mouseY = e.clientY;
         if (dragIdx >= 0) {
-          points[dragIdx].x = mouseX - dragOffX;
-          points[dragIdx].y = mouseY - dragOffY;
-          enforceConstraints(dragIdx);
+          if (
+            !protractorVisible &&
+            Math.hypot(mouseX - holdStartX, mouseY - holdStartY) > MOVE_CANCEL
+          ) {
+            clearTimeout(protractorTimer);
+            protractorTimer = null;
+          }
+          if (!protractorVisible) {
+            points[dragIdx].x = mouseX - dragOffX;
+            points[dragIdx].y = mouseY - dragOffY;
+            enforceConstraints(dragIdx);
+          }
           draw();
           return;
         }
         hoverIdx = hitTest(mouseX, mouseY);
         draw();
       });
-
       canvas.addEventListener("mouseup", (e) => {
         if (e.button === 0) {
+          clearTimeout(protractorTimer);
+          protractorTimer = null;
+          protractorVisible = false;
+          protractorIdx = -1;
           dragIdx = -1;
+          draw();
         } else if (e.button === 1) {
           if (connectStart >= 0) {
             const idx = hitTest(e.clientX, e.clientY);
@@ -778,8 +871,10 @@
           }
         }
       });
-
       canvas.addEventListener("mouseleave", () => {
+        clearTimeout(protractorTimer);
+        protractorVisible = false;
+        protractorIdx = -1;
         dragIdx = -1;
         connectStart = -1;
         hoverIdx = -1;
@@ -788,7 +883,6 @@
       canvas.addEventListener("wheel", (e) => e.preventDefault(), {
         passive: false,
       });
-
       resize();
     </script>
   </body>
